@@ -57,19 +57,45 @@ jobs:
           echo "new=$NEW_COUNT" >> "$GITHUB_OUTPUT"
           UPSTREAM_SHA=$(git rev-parse --short upstream/main)
           echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          BASE_SHA=$(git rev-parse HEAD)
           git checkout -B "$SYNC_BRANCH"
-          if git merge upstream/main --no-edit; then
-            echo "merged=true" >> "$GITHUB_OUTPUT"
-          else
-            # || true: a merge can also fail before leaving a merge in
-            # progress (e.g. index.lock); abort must not mask the conflict
-            # report with a set -e exit.
-            git merge --abort || true
-            echo "merged=false" >> "$GITHUB_OUTPUT"
+          if ! git merge upstream/main --no-commit --no-ff; then
+            CONFLICT_FILES=$(git diff --name-only --diff-filter=U)
+            NON_WF_CONFLICTS=$(echo "$CONFLICT_FILES" | grep -v '^\.github/workflows/' || true)
+            if [ -z "$CONFLICT_FILES" ] || [ -n "$NON_WF_CONFLICTS" ]; then
+              # || true: a merge can also fail before leaving a merge in
+              # progress (e.g. index.lock); abort must not mask the conflict
+              # report with a set -e exit.
+              git merge --abort || true
+              git checkout --detach "$BASE_SHA"
+              git branch -D "$SYNC_BRANCH" || true
+              echo "merged=false" >> "$GITHUB_OUTPUT"
+              echo "conflict=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
+          # Ignore upstream .github/workflows/ changes (GITHUB_TOKEN lacks
+          # `workflows` permission). Remove staged/untracked/conflicted
+          # workflow files first so upstream additions cannot remain, then
+          # restore the fork's local .github/workflows/ from HEAD.
+          git rm -rf --ignore-unmatch -- .github/workflows/
+          git clean -fd -- .github/workflows/
+          git checkout HEAD -- .github/workflows/
+          if [ -z "$(git diff --cached HEAD --name-only)" ]; then
+            echo "Only .github/workflows/ changed in upstream/main — nothing substantive to sync."
+            git merge --abort || git reset --hard HEAD
+            git checkout --detach "$BASE_SHA"
+            git branch -D "$SYNC_BRANCH" || true
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit --no-edit
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
 
       - name: Report conflict as an issue (no destructive PR)
-        if: steps.merge.outputs.merged == 'false'
+        if: steps.merge.outputs.merged == 'false' && steps.merge.outputs.conflict == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.merge.outputs.sha }}
@@ -170,7 +196,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$INTEGRATION_SKIPPED" = "true" ]; then
-            INTEG_NOTE="integration: ⏭️ skipped (TINYFISH_API_KEY secret not configured)"
+            INTEG_NOTE="integration: ⏭ skipped (TINYFISH_API_KEY secret not configured)"
           elif [ "$INTEGRATION" = "success" ]; then
             INTEG_NOTE="integration: ✅ passed against the real hosted upstream"
           else
@@ -181,7 +207,7 @@ jobs:
           elif [ "$GATE" = "success" ] && [ "$INTEGRATION_SKIPPED" = "true" ]; then
             GATE_NOTE="✅ Gate passed: lint / type-check / unit tests; $INTEG_NOTE"
           else
-            GATE_NOTE="⚠️ **Gate FAILED on the merge (lint/tests: $GATE; $INTEG_NOTE)** — review the workflow run; nothing auto-merges."
+            GATE_NOTE="⚠ **Gate FAILED on the merge (lint/tests: $GATE; $INTEG_NOTE)** — review the workflow run; nothing auto-merges."
           fi
           TITLE="Sync upstream $SHA"
           BODY="## Upstream sync
